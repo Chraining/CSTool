@@ -19,7 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 const CLASS_NAME: PCWSTR = w!("CSToolSettings");
 const CLIENT_W: i32 = 440;
-const CLIENT_H: i32 = 576;
+const CLIENT_H: i32 = 624;
 const STATUS_TIMER: usize = 1;
 
 const ID_MODE: i32 = 101;
@@ -27,6 +27,7 @@ const ID_BANNER_TITLE: i32 = 102;
 const ID_BANNER_DETAIL: i32 = 120;
 const ID_FOOTER: i32 = 121;
 const ID_DOWNLOAD: i32 = 122;
+const ID_RETURN_LIVE: i32 = 123;
 const ID_TYPE: i32 = 103;
 const ID_WINDOW: i32 = 104;
 const ID_REFRESH: i32 = 105;
@@ -183,24 +184,26 @@ fn build() {
     add(w!("msctls_trackbar32"), "", TBS_AUTOTICKS_ | WS_TAB, 0, 102, 286, 264, 30, ID_RETURN, false);
     label("", 374, 292, 46, ID_RETURN_VALUE);
     label("满足买枪阶段或复活的切回条件后，才开始计算“延迟切回”。", 20, 320, 400, ID_HINT);
+    add(w!("BUTTON"), "回合正式开局（冻结结束）时兜底立即切回", BS_AUTOCHECKBOX_ | WS_TAB, 0, 20, 346, 400, 22, ID_RETURN_LIVE, false);
+    label("暂停或买枪期间再次切出时，冻结结束立即拉回游戏（忽略延迟切回）。", 38, 368, 382, ID_HINT);
     for id in [ID_DELAY, ID_RETURN] {
         send(id, TBM_SETRANGE_, 1, (MAX_DELAY as isize) << 16);
         send(id, TBM_SETPAGESIZE_, 0, 1);
     }
 
-    header("切屏时的附加动作", 352);
-    label("附加动作", 20, 380, 84, -1);
-    add(w!("COMBOBOX"), "", CBS_DROPDOWNLIST_ | WS_VSCROLL_ | WS_TAB, 0, 108, 376, 312, 200, ID_ACTION, false);
-    add(w!("BUTTON"), "切屏前松开按住的键盘键和鼠标键", BS_AUTOCHECKBOX_ | WS_TAB, 0, 20, 408, 400, 22, ID_RELEASE, false);
-    label("松开后需要实际松手再按下才能继续输入（最长 5 秒）。", 38, 430, 382, ID_HINT);
+    header("切屏时的附加动作", 400);
+    label("附加动作", 20, 428, 84, -1);
+    add(w!("COMBOBOX"), "", CBS_DROPDOWNLIST_ | WS_VSCROLL_ | WS_TAB, 0, 108, 424, 312, 200, ID_ACTION, false);
+    add(w!("BUTTON"), "切屏前松开按住的键盘键和鼠标键", BS_AUTOCHECKBOX_ | WS_TAB, 0, 20, 456, 400, 22, ID_RELEASE, false);
+    label("松开后需要实际松手再按下才能继续输入（最长 5 秒）。", 38, 478, 382, ID_HINT);
 
-    header("CS2 连接", 462);
-    add(w!("STATIC"), "", SS_NOPREFIX_ | SS_PATHELLIPSIS_, 0, 20, 490, 320, 20, ID_CS2_PATH, false);
-    add(w!("BUTTON"), "选择…", WS_TAB, 0, 348, 486, 72, 26, ID_CS2_BROWSE, false);
-    label("", 20, 522, 320, ID_CFG_STATUS);
-    add(w!("BUTTON"), "写入配置", WS_TAB, 0, 348, 518, 72, 26, ID_CFG_WRITE, false);
-    label("关闭此窗口后，程序继续在系统托盘中运行。", 20, 550, 300, ID_FOOTER);
-    add(w!("BUTTON"), "下载新版本", WS_TAB, 0, 328, 545, 92, 26, ID_DOWNLOAD, false);
+    header("CS2 连接", 510);
+    add(w!("STATIC"), "", SS_NOPREFIX_ | SS_PATHELLIPSIS_, 0, 20, 538, 320, 20, ID_CS2_PATH, false);
+    add(w!("BUTTON"), "选择…", WS_TAB, 0, 348, 534, 72, 26, ID_CS2_BROWSE, false);
+    label("", 20, 570, 320, ID_CFG_STATUS);
+    add(w!("BUTTON"), "写入配置", WS_TAB, 0, 348, 566, 72, 26, ID_CFG_WRITE, false);
+    label("关闭此窗口后，程序继续在系统托盘中运行。", 20, 598, 300, ID_FOOTER);
+    add(w!("BUTTON"), "下载新版本", WS_TAB, 0, 328, 593, 92, 26, ID_DOWNLOAD, false);
     show_item(ID_DOWNLOAD, false);
     add_tooltip(&[ID_DELAY], (20, 252, 400, 30), "推荐 4 秒，方便观看完整的死亡视角");
 }
@@ -256,6 +259,7 @@ fn load() {
     let cfg = a.cfg.borrow().clone();
     a.ui.loading.set(true);
     sync_mode_selection();
+    send(ID_RETURN_LIVE, BM_SETCHECK_, cfg.return_on_live as usize, 0);
     send(ID_RELEASE, BM_SETCHECK_, cfg.release_input as usize, 0);
     send(ID_TYPE, CB_SETCURSEL_, cfg.target_type as usize, 0);
     send(ID_DELAY, TBM_SETPOS_, 1, cfg.delay as isize);
@@ -402,7 +406,12 @@ fn readiness() -> (usize, String, String) {
         return text(PROBLEM, "CS2 正在运行，但没有收到游戏数据", "请重启一次 CS2，让它加载刚写入的配置。");
     }
     if !cfg.auto_switch_out {
-        return text(READY, "已就绪", "手动切出后，下一回合买枪时自动切回。");
+        let detail = if cfg.return_on_live {
+            "手动切出后，下一回合买枪或开局时自动切回。"
+        } else {
+            "手动切出后，下一回合买枪时自动切回。"
+        };
+        return text(READY, "已就绪", detail);
     }
     (READY, "已就绪".to_string(), format!("已连接 CS2（端口 {port}），死亡后会自动切屏。"))
 }
@@ -526,6 +535,11 @@ fn on_command(id: i32, code: u32) {
                 _ => return,
             }
             crate::set_enabled(index != 2);
+        }
+        (ID_RETURN_LIVE, _) => {
+            let mut cfg = app().cfg.borrow_mut();
+            cfg.return_on_live = send(ID_RETURN_LIVE, BM_GETCHECK_, 0, 0) == 1;
+            cfg.save();
         }
         (ID_RELEASE, _) => {
             let release_input = send(ID_RELEASE, BM_GETCHECK_, 0, 0) == 1;

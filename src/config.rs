@@ -41,6 +41,7 @@ pub struct Config {
     pub app: String,
     pub delay: u32,
     pub return_delay: u32,
+    pub return_on_live: bool,
     pub action: Action,
     pub release_input: bool,
     pub check_updates: bool,
@@ -60,6 +61,7 @@ impl Default for Config {
             // Four seconds leaves time to watch the whole death camera. 4 秒可以看完完整的死亡视角。
             delay: 4,
             return_delay: 0,
+            return_on_live: true,
             action: Action::None,
             release_input: false,
             check_updates: true,
@@ -108,6 +110,7 @@ impl Config {
             app: text(&v["app"], "").trim().to_string(),
             delay: delay(&v["delay"], default.delay),
             return_delay: delay(&v["return_delay"], default.return_delay),
+            return_on_live: v["return_on_live"].as_bool().unwrap_or(default.return_on_live),
             action: match v["action"].as_str() {
                 Some("close") => Action::Close,
                 Some("pause") => Action::Pause,
@@ -138,6 +141,7 @@ impl Config {
             "app": self.app,
             "delay": self.delay,
             "return_delay": self.return_delay,
+            "return_on_live": self.return_on_live,
             "action": match self.action {
                 Action::None => "none",
                 Action::Close => "close",
@@ -153,5 +157,15 @@ impl Config {
             let _ = std::fs::create_dir_all(dir);
         }
         let _ = std::fs::write(path, serde_json::to_vec_pretty(&v).unwrap_or_default());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn return_on_live_is_enabled_by_default() {
+        assert!(Config::default().return_on_live);
     }
 }

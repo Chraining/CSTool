@@ -75,6 +75,7 @@ pub struct Engine {
     played_in_foreground: bool,
     last_manual_focus: Option<bool>,
     previous_buy_phase: Option<bool>,
+    previous_live_phase: Option<bool>,
     last_manual_round_update: Option<Instant>,
     restore_pending: bool,
     media_toggled: bool,
@@ -183,7 +184,20 @@ impl Engine {
             && !s.has_player && s.map_phase.is_empty() && s.round_phase.is_empty();
         if !recent_round {
             self.previous_buy_phase = None;
+            self.previous_live_phase = None;
         }
+        let entered_live = if cfg.enabled && s.has_player && s.map_phase == "intermission" {
+            self.previous_live_phase = Some(false);
+            false
+        } else if cfg.enabled && s.has_player && s.map_phase == "live" && matches!(s.round_phase.as_str(), "freezetime" | "live" | "over") {
+            let is_live = s.round_phase == "live";
+            self.previous_live_phase.replace(is_live) == Some(false) && is_live
+        } else {
+            if !(incomplete_update && recent_round) {
+                self.previous_live_phase = None;
+            }
+            false
+        };
         if (active || keep_manual_round) && (intermission || matches!(s.round_phase.as_str(), "freezetime" | "live" | "over")) {
             self.last_manual_round_update = Some(Instant::now());
         }
@@ -209,12 +223,21 @@ impl Engine {
         } else if matches!(s.round_phase.as_str(), "freezetime" | "live" | "over") {
             let buy_phase = s.round_phase == "freezetime";
             let entered_buy = self.previous_buy_phase.replace(buy_phase) == Some(false) && buy_phase;
-            let buy_return = entered_buy && (self.played_in_foreground || !cfg.auto_switch_out);
+            let can_return = self.played_in_foreground || !cfg.auto_switch_out;
+            let buy_return = entered_buy && can_return;
+            let live_return = cfg.return_on_live && entered_live && can_return;
             let respawn_return = !cfg.auto_switch_out && self.is_dead && matches!(s.round_phase.as_str(), "live" | "freezetime");
-            let auto_return = !foreground && (buy_return || respawn_return);
+            let auto_return = !foreground && (buy_return || live_return || respawn_return);
             let user_returned = foreground && self.last_manual_focus == Some(false);
             self.last_manual_focus = Some(foreground);
-            if auto_return && !self.manual_return_pending {
+            if !foreground && live_return {
+                if self.manual_return_pending || self.return_timer_active {
+                    self.manual_return_pending = false;
+                    self.return_timer_active = false;
+                    p.stop_return_timer();
+                }
+                self.finish_manual_return(cfg, p);
+            } else if auto_return && !self.manual_return_pending {
                 if cfg.auto_switch_out || cfg.return_delay == 0 {
                     self.finish_manual_return(cfg, p);
                 } else {
@@ -232,7 +255,7 @@ impl Engine {
                     p.start_return_timer(cfg.return_delay * 1000);
                 }
             }
-            if entered_buy {
+            if if cfg.return_on_live { entered_live } else { entered_buy } {
                 self.played_in_foreground = false;
             }
             self.played_in_foreground |= foreground;
@@ -271,7 +294,7 @@ impl Engine {
         }
 
         if self.should_restore(s) {
-            self.schedule_return(cfg, p);
+            self.schedule_return(s, entered_live, cfg, p);
         } else if self.return_timer_active && !self.manual_return_pending {
             self.return_timer_active = false;
             p.stop_return_timer();
@@ -285,7 +308,19 @@ impl Engine {
         s.health > 0 && matches!(s.round_phase.as_str(), "freezetime" | "" | "live")
     }
 
-    fn schedule_return(&mut self, cfg: &Config, p: &mut dyn Platform) {
+    fn record_round_phase(&mut self, s: &Snapshot) {
+        if matches!(s.round_phase.as_str(), "freezetime" | "live" | "over") {
+            self.previous_buy_phase = Some(s.round_phase == "freezetime");
+            self.last_manual_round_update = Some(Instant::now());
+        }
+    }
+
+    fn schedule_return(&mut self, s: &Snapshot, entered_live: bool, cfg: &Config, p: &mut dyn Platform) {
+        self.record_round_phase(s);
+        if cfg.return_on_live && entered_live {
+            self.restore_context(cfg, p);
+            return;
+        }
         if self.return_timer_active {
             return;
         }
@@ -412,6 +447,8 @@ impl Engine {
         }
 
         p.schedule_restore_game();
+        self.played_in_foreground = true;
+        self.last_manual_focus = Some(true);
         if self.media_toggled && cfg.action == Action::Pause {
             self.pause_recheck = self.media_exe(cfg, p).filter(|exe| cfg.target_type == TargetType::Url || crate::win::is_browser_exe(exe));
             self.pause_recheck_armed = false;
@@ -768,8 +805,9 @@ mod tests {
     }
 
     #[test]
-    fn manual_switch_returns_only_on_next_buy_phase() {
-        let (mut e, mut m, cfg) = (Engine::default(), mock(), window_cfg());
+    fn manual_switch_returns_only_on_next_buy_phase_when_live_fallback_is_off() {
+        let (mut e, mut m) = (Engine::default(), mock());
+        let cfg = Config { return_on_live: false, ..window_cfg() };
         let buy = snap(100, false, "freezetime", "live");
         let live = snap(100, false, "live", "live");
         e.on_snapshot(&buy, &cfg, &mut m);
@@ -820,7 +858,7 @@ mod tests {
     #[test]
     fn return_only_honors_delay_across_round_phases() {
         for respawn in [false, true] {
-            let cfg = Config { auto_switch_out: false, return_delay: 5, ..window_cfg() };
+            let cfg = Config { auto_switch_out: false, return_delay: 5, return_on_live: respawn, ..window_cfg() };
             let (mut e, mut m) = (Engine::default(), mock());
             m.away = true;
             let live = snap(100, false, "live", "live");
@@ -1333,6 +1371,88 @@ mod tests {
         e.on_snapshot(&snap(100, false, "freezetime", "intermission"), &cfg, &mut m);
         assert!(m.log.is_empty());
         e.on_snapshot(&snap(100, false, "freezetime", "live"), &cfg, &mut m);
+        assert_eq!(m.log, ["restore_game_now"]);
+    }
+
+    #[test]
+    fn live_fallback_returns_again_after_manual_switch_out_during_timeout() {
+        let (mut e, mut m) = (Engine::default(), mock());
+        m.direct_media = true;
+        let cfg = Config { action: Action::Pause, ..window_cfg() };
+        e.on_snapshot(&snap(0, false, "live", "live"), &cfg, &mut m);
+        e.on_switch_out_timer(&cfg, &mut m);
+        e.on_snapshot(&snap(100, false, "freezetime", "live"), &cfg, &mut m);
+        e.on_restore_timer(&mut m);
+        assert!(has(&m, "restore_game_now"));
+        m.log.clear();
+
+        // Player sees a timeout during buy time and manually switches back out.
+        // 玩家在买枪阶段看到暂停，又手动切出去看视频。
+        m.away = true;
+        e.on_snapshot(&snap(100, false, "freezetime", "live"), &cfg, &mut m);
+        assert!(m.log.is_empty());
+
+        // Timeout ends and round goes live: immediately pull player back and pause media.
+        // 暂停结束进入 live：立即拉回游戏并暂停媒体。
+        e.on_snapshot(&snap(100, false, "live", "live"), &cfg, &mut m);
+        assert_eq!(m.log, ["restore_game_now", "direct_pause"]);
+
+        // Switching out again mid-round must not keep yanking focus on every live tick.
+        // 回合进行途中再次切出，不应在后续每条 live 消息上反复抢焦点。
+        m.log.clear();
+        e.on_snapshot(&snap(100, false, "live", "live"), &cfg, &mut m);
+        assert!(m.log.is_empty());
+    }
+
+    #[test]
+    fn live_fallback_skips_remaining_return_delay_when_round_goes_live() {
+        // Auto-switch-out mode: pending return timer is bypassed as soon as round goes live.
+        let (mut e, mut m) = (Engine::default(), mock());
+        let cfg = Config { return_delay: 8, ..window_cfg() };
+        e.on_snapshot(&snap(0, false, "live", "live"), &cfg, &mut m);
+        e.on_switch_out_timer(&cfg, &mut m);
+        m.log.clear();
+        e.on_snapshot(&snap(100, false, "freezetime", "live"), &cfg, &mut m);
+        assert_eq!(m.log, ["return_in 8000"]);
+        e.on_snapshot(&snap(100, false, "live", "live"), &cfg, &mut m);
+        assert_eq!(m.log, ["return_in 8000", "stop_return", "restore_game"]);
+
+        // Return-only mode: pending manual return timer is bypassed immediately on live.
+        let (mut e2, mut m2) = (Engine::default(), mock());
+        m2.away = true;
+        let cfg2 = Config { auto_switch_out: false, return_delay: 8, ..window_cfg() };
+        e2.on_snapshot(&snap(100, false, "over", "live"), &cfg2, &mut m2);
+        e2.on_snapshot(&snap(100, false, "freezetime", "live"), &cfg2, &mut m2);
+        assert_eq!(m2.log, ["return_in 8000"]);
+        e2.on_snapshot(&snap(100, false, "live", "live"), &cfg2, &mut m2);
+        assert_eq!(m2.log, ["return_in 8000", "stop_return", "restore_game_now"]);
+    }
+
+    #[test]
+    fn live_fallback_does_not_steal_focus_from_background_only_game() {
+        let (mut e, mut m, cfg) = (Engine::default(), mock(), window_cfg());
+        m.away = true;
+        e.on_snapshot(&snap(100, false, "freezetime", "live"), &cfg, &mut m);
+        e.on_snapshot(&snap(100, false, "live", "live"), &cfg, &mut m);
+        assert!(m.log.is_empty());
+    }
+
+    #[test]
+    fn live_fallback_catches_immediate_switch_out_after_delayed_buy_return() {
+        let (mut e, mut m) = (Engine::default(), mock());
+        let cfg = Config { return_delay: 5, ..window_cfg() };
+        e.on_snapshot(&snap(0, false, "live", "live"), &cfg, &mut m);
+        e.on_switch_out_timer(&cfg, &mut m);
+        e.on_snapshot(&snap(100, false, "freezetime", "live"), &cfg, &mut m);
+        e.on_snapshot(&snap(100, false, "freezetime", "live"), &cfg, &mut m);
+        e.on_return_timer(&cfg, &mut m);
+        e.on_restore_timer(&mut m);
+        m.log.clear();
+
+        // Player switches out right before freezetime ends, with no extra freezetime snapshot.
+        m.away = true;
+        e.on_snapshot(&Snapshot::default(), &cfg, &mut m);
+        e.on_snapshot(&snap(100, false, "live", "live"), &cfg, &mut m);
         assert_eq!(m.log, ["restore_game_now"]);
     }
 }
